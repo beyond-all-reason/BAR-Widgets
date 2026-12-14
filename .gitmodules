@@ -6,3 +6,23 @@
 	path = Widgets/tetrisface
 	url = https://github.com/tetrisface/community-widgets.git
 	branch = main
+[submodule "Widgets/gui_advanced_players_list"]
+	path = Widgets/gui_advanced_players_list
+	url = https://github.com/OmarElabd/bar-advanced-players-list.git
+	branch = main
+[submodule "Widgets/gui_ultimate_damage_display"]
+	path = Widgets/gui_ultimate_damage_display
+	url = https://github.com/OmarElabd/bar-ultimate-damage-display.git
+	branch = main
+[submodule "Widgets/gui_line_of_fire_preview"]
+	path = Widgets/gui_line_of_fire_preview
+	url = https://github.com/OmarElabd/bar-line-of-fire.git
+	branch = main
+[submodule "Widgets/gui_enemy_range_centers"]
+	path = Widgets/gui_enemy_range_centers
+	url = https://github.com/OmarElabd/bar-enemy-range-centers.git
+	branch = main
+[submodule "Widgets/gui_extended_wreck_info"]
+	path = Widgets/gui_extended_wreck_info
+	url = https://github.com/OmarElabd/bar-extended-wreck-info.git
+	branch = main
