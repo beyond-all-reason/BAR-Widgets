@@ -25,6 +25,7 @@ local COL_NEAR   = { 0.62, 0.44, 1.00 } -- 2..1 min
 local COL_CLOSE  = { 0.47, 0.24, 0.95 } -- 60..15s
 local COL_MIST   = { 0.36, 0.12, 0.85 } -- < 15s, pulsing
 local COL_HIDDEN = { 0.45, 0.15, 0.90 } -- "?" for wrecks in the fog
+local TIMER_ALPHA = 0.85
 
 local gameSpeed = Game.gameSpeed
 local maxDistSq = maxDrawDist * maxDrawDist
@@ -56,6 +57,8 @@ local max = math.max
 local min = math.min
 local sin   = math.sin
 local abs   = math.abs
+local log   = math.log
+local round = math.round
 local format = string.format
 
 local tracked = {}
@@ -132,6 +135,217 @@ local glTexture = gl.Texture
 local glTexRect = gl.TexRect
 local glRect = gl.Rect
 local glGetTextWidth = gl.GetTextWidth
+local glScale = gl.Scale
+local glCreateList = gl.CreateList
+local glCallList = gl.CallList
+local glDeleteList = gl.DeleteList
+
+local ZOMBIE_COUNT_MODES = { "No", "Numeric", "Symbolic (skulls)" }
+local COUNT_MODE = { OFF = 1, NUMERIC = 2, SKULLS = 3 }
+local ZOMBIE_COUNT_OPTION_ID = "zombie_wreck_timers__zombieCountMode"
+local WAS_ZOMBIE_PARAM = "wasZombie"
+local PACK_ZOMBIE_MODES = { hydra = true, akumu = true }
+local PACK_ENABLE_PARAM = "zombie_enable_hydra"
+local SUBSTITUTE_POOL_PARAM = "zombie_wraith_respawn_pool"
+local PACK_SETTING_PARAMS = {
+	zombie_minimum_spawns = "smallest",
+	zombie_maximum_spawns = "largest",
+	zombie_minimum_spawn_growth_rate = "smallestGrowthRate",
+	zombie_maximum_spawn_growth_rate = "largestGrowthRate",
+	zombie_bottom_band_delay = "smallestGrowthDelayMinutes",
+	zombie_maximum_spawn_growth_delay = "largestGrowthDelayMinutes",
+	zombie_spawn_count_cap = "cap",
+}
+local PACK_GROWTH_RATE_DEFAULT = 1.04
+local packSettings = { -- the gadget's defaults
+	smallest = 2,
+	largest = 6,
+	smallestGrowthRate = PACK_GROWTH_RATE_DEFAULT,
+	largestGrowthRate = PACK_GROWTH_RATE_DEFAULT,
+	smallestGrowthDelayMinutes = 15,
+	largestGrowthDelayMinutes = 10,
+	cap = 15,
+}
+local FRAMES_PER_MINUTE = gameSpeed * 60
+local COUNT_TEXT_SIZE = textSize * 0.75
+local COUNT_TEXT_OFFSET = -textSize * 0.95
+local SKULL_ICON = "icons/skull.png" -- light face, dark lines
+local SKULL_ICON_DARK = PANEL_ICON -- dark face, light lines
+local SKULL_ROWS = { { 1 }, { 2 }, { 3 }, { 4 }, { 3, 2 } } -- skulls per row, by skull count
+local SKULL_SCALE_START = 2 -- average pack size that shows 1 skull
+local SKULL_SIZE_SMALLEST = 5
+local SKULL_SIZE_LARGEST = 20
+local SKULL_POWER_SMALLEST = 55 -- about a Grunt
+local SKULL_POWER_LARGEST = 28500 -- about a Behemoth
+local SKULL_GAP_FRAC = 0.15 -- in skull sizes
+local SKULL_OUTLINE_FRAC = 0.06 -- in skull sizes
+local SKULL_OUTLINE_OFFSETS = { { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } } -- in outline widths
+local SKULL_NO_OFFSET = { { 0, 0 } }
+local SKULL_TOP_OFFSET = -textSize * 0.3
+
+local zombieCountMode = COUNT_MODE.OFF
+local packSkull = {} -- wreck or heap featureDefID -> skull size and darkness, only for units that rise as a pack
+local packSmallest, packLargest, packText, packSkullCount
+local skullScaleEnd = SKULL_SCALE_START
+local skullLists = {} -- skull count -> display lists at skull size 1, hanging from y = 0
+
+local function skullForPower(power)
+	local strength = log(power / SKULL_POWER_SMALLEST) / log(SKULL_POWER_LARGEST / SKULL_POWER_SMALLEST)
+	strength = max(0, min(1, strength))
+	return {
+		size = SKULL_SIZE_SMALLEST + (SKULL_SIZE_LARGEST - SKULL_SIZE_SMALLEST) * strength,
+		darkness = strength,
+	}
+end
+
+-- reads the customParams in the gadget's order, so the same unitDef wins
+local function readPackSettings()
+	local packsEnabled = PACK_ZOMBIE_MODES[Spring.GetModOptions().zombies] == true
+	local hasSubstitutePool = false
+	for unitDefID = 1, #UnitDefs do
+		local unitDef = UnitDefs[unitDefID]
+		local customParams = unitDef.customParams
+		for paramName, settingName in pairs(PACK_SETTING_PARAMS) do
+			packSettings[settingName] = tonumber(customParams[paramName]) or packSettings[settingName]
+		end
+		local packOverride = tonumber(customParams[PACK_ENABLE_PARAM])
+		if packOverride then
+			packsEnabled = packOverride == 1
+		end
+		hasSubstitutePool = hasSubstitutePool or customParams[SUBSTITUTE_POOL_PARAM] ~= nil
+
+		local wreckDef = unitDef.speed > 0 and FeatureDefNames[unitDef.corpse]
+		if wreckDef then
+			local skull = skullForPower(unitDef.power)
+			packSkull[wreckDef.id] = skull
+			local heapDef = isHeapDef[wreckDef.deathFeatureID] and FeatureDefs[wreckDef.deathFeatureID]
+				or FeatureDefNames[unitDef.name .. HEAP_NAME_SUFFIX]
+			if heapDef then
+				packSkull[heapDef.id] = skull
+			end
+		end
+	end
+
+	packSettings.smallest = max(1, floor(packSettings.smallest))
+	packSettings.largest = max(packSettings.smallest, floor(packSettings.largest))
+	packSettings.cap = max(packSettings.largest, floor(packSettings.cap))
+	packSettings.smallestGrowthDelayMinutes = max(0, packSettings.smallestGrowthDelayMinutes)
+	packSettings.largestGrowthDelayMinutes = max(0, packSettings.largestGrowthDelayMinutes)
+	if packSettings.smallestGrowthRate <= 0 then
+		packSettings.smallestGrowthRate = PACK_GROWTH_RATE_DEFAULT
+	end
+	if packSettings.largestGrowthRate <= 0 then
+		packSettings.largestGrowthRate = PACK_GROWTH_RATE_DEFAULT
+	end
+
+	-- with a substitute pool the gadget raises other units, so the count can't be known here
+	if not packsEnabled or hasSubstitutePool then
+		packSkull = {}
+	end
+end
+
+-- the pack range grows with the game clock, as in the gadget's getSmallestPack and getSpawnCountMaximum
+local function packRangeAt(minutes)
+	local settings = packSettings
+	local largestGrowthMinutes = max(0, minutes - settings.largestGrowthDelayMinutes)
+	local largest = min(settings.cap, round(settings.largest * settings.largestGrowthRate ^ largestGrowthMinutes))
+	local smallestGrowthMinutes = max(0, minutes - settings.smallestGrowthDelayMinutes)
+	local smallest = min(round(settings.smallest * settings.smallestGrowthRate ^ smallestGrowthMinutes), largest)
+	return smallest, largest
+end
+
+-- the skull scale ends at the average pack of the minute the largest pack reaches the cap
+local function getSkullScaleEnd()
+	local settings = packSettings
+	if settings.largestGrowthRate > 1 and settings.largest < settings.cap then
+		local growthMinutes = log(settings.cap / settings.largest) / log(settings.largestGrowthRate)
+		local smallest, largest = packRangeAt(settings.largestGrowthDelayMinutes + growthMinutes)
+		return (smallest + largest) / 2
+	end
+
+	if settings.smallestGrowthRate > 1 then
+		return settings.largest -- the smallest pack grows until it meets the largest
+	end
+
+	return (settings.smallest + settings.largest) / 2
+end
+
+local function updatePackRange(frame)
+	local smallest, largest = packRangeAt(frame / FRAMES_PER_MINUTE)
+	if smallest == packSmallest and largest == packLargest then
+		return
+	end
+
+	packSmallest, packLargest = smallest, largest
+	if smallest == largest then
+		packText = format("x%d", largest)
+	else
+		packText = format("x%d-%d", smallest, largest)
+	end
+
+	local skullCountMax = #SKULL_ROWS
+	local scaleSpan = skullScaleEnd - SKULL_SCALE_START
+	if scaleSpan > 0 then
+		local skullCount = ceil(((smallest + largest) / 2 - SKULL_SCALE_START) * skullCountMax / scaleSpan)
+		packSkullCount = max(1, min(skullCountMax, skullCount))
+	else
+		packSkullCount = skullCountMax
+	end
+end
+
+local function drawSkullRows(skullCount, icon, offsets)
+	local rows = SKULL_ROWS[skullCount]
+	local step = 1 + SKULL_GAP_FRAC
+	glTexture(icon)
+	for rowIndex = 1, #rows do
+		local rowCount = rows[rowIndex]
+		local left = -(rowCount * step - SKULL_GAP_FRAC) / 2
+		local top = -(rowIndex - 1) * step
+		for column = 0, rowCount - 1 do
+			for offsetIndex = 1, #offsets do
+				local offset = offsets[offsetIndex]
+				local x = left + column * step + offset[1] * SKULL_OUTLINE_FRAC
+				local y = top + offset[2] * SKULL_OUTLINE_FRAC
+				glTexRect(x, y - 1, x + 1, y)
+			end
+		end
+	end
+	glTexture(false)
+end
+
+local function createSkullLists()
+	for skullCount = 1, #SKULL_ROWS do
+		skullLists[skullCount] = {
+			outline = glCreateList(drawSkullRows, skullCount, SKULL_ICON, SKULL_OUTLINE_OFFSETS),
+			light = glCreateList(drawSkullRows, skullCount, SKULL_ICON, SKULL_NO_OFFSET),
+			dark = glCreateList(drawSkullRows, skullCount, SKULL_ICON_DARK, SKULL_NO_OFFSET),
+		}
+	end
+end
+
+local function deleteSkullLists()
+	for _, lists in pairs(skullLists) do
+		glDeleteList(lists.outline)
+		glDeleteList(lists.light)
+		glDeleteList(lists.dark)
+	end
+	skullLists = {}
+end
+
+-- the dark skull is faded in over the light one, so the face darkens while its lines light up
+local function drawSkulls(skull, r, g, b, alpha)
+	local lists = skullLists[packSkullCount]
+	glTranslate(0, SKULL_TOP_OFFSET, 0)
+	glScale(skull.size, skull.size, 1)
+	glColor(0, 0, 0, alpha)
+	glCallList(lists.outline)
+	glColor(r, g, b, alpha)
+	glCallList(lists.light)
+	if skull.darkness > 0 then
+		glColor(r, g, b, alpha * skull.darkness)
+		glCallList(lists.dark)
+	end
+end
 
 local function untrackFeature(featureID)
 	if tracked[featureID] then
@@ -170,7 +384,10 @@ local function tryAddFeature(featureID, knownCreation)
 			data.delayFrames = spawnFrame - frame
 		end
 	end
-	if isHeapDef[spGetFeatureDefID(featureID)] then
+	local featureDefID = spGetFeatureDefID(featureID)
+	data.skull = packSkull[featureDefID]
+	data.wasZombie = spGetFeatureRulesParam(featureID, WAS_ZOMBIE_PARAM) == 1
+	if isHeapDef[featureDefID] then
 		data.isHeap = true
 		-- a heap's timer runs until it turns into a wreck, which then waits its own delay
 		if data.delayFrames and heapDelayMultiplier > 0 then
@@ -219,6 +436,7 @@ local function syncTrackedFeature(featureID, data, frame)
 	end
 	data.hidden = false
 	data.spawnFrame = spawnFrame
+	data.wasZombie = spGetFeatureRulesParam(featureID, WAS_ZOMBIE_PARAM) == 1
 	data.x = x
 	data.y = y
 	data.z = z
@@ -516,12 +734,24 @@ local function registerOptions()
 				panelMode = PANEL_MODES[value] or panelMode
 			end,
 		},
+		{
+			id = ZOMBIE_COUNT_OPTION_ID,
+			widgetname = "Zombie Wreck Timers",
+			name = "Show how many zombies",
+			description = "In Hydra and Akumu, shows under each timer how many zombies the wreck can raise.\nNumeric: the range the game picks from right now.\nSymbolic: 1 to 5 skulls, more as packs grow toward the lobby's biggest. Stronger units get bigger, darker skulls.\nWrecks that raise a single zombie show nothing.",
+			type = "select",
+			options = ZOMBIE_COUNT_MODES,
+			value = zombieCountMode,
+			onchange = function(_, value)
+				zombieCountMode = ZOMBIE_COUNT_MODES[value] and value or zombieCountMode
+			end,
+		},
 	})
 end
 
 local function unregisterOptions()
 	if WG["options"] and WG["options"].removeOptions then
-		WG["options"].removeOptions({ PANEL_OPTION_ID })
+		WG["options"].removeOptions({ PANEL_OPTION_ID, ZOMBIE_COUNT_OPTION_ID })
 	end
 end
 
@@ -534,6 +764,10 @@ function widget:Initialize()
 
 	registerOptions()
 	readHeapDelayMultiplier()
+	readPackSettings()
+	skullScaleEnd = getSkullScaleEnd()
+	updatePackRange(spGetGameFrame())
+	createSkullLists()
 
 	-- corpses found at game start were queued this frame, so their delay is
 	-- exact too; after a mid-game /luaui reload it is unknown -> no prediction
@@ -560,6 +794,7 @@ function widget:GameFrame(frame)
 		return
 	end
 
+	updatePackRange(frame)
 	for featureID, data in pairs(tracked) do
 		syncTrackedFeature(featureID, data, frame)
 	end
@@ -572,6 +807,7 @@ function widget:DrawWorld()
 
 	local frame = spGetGameFrame()
 	local camX, camY, camZ = spGetCameraPosition()
+	local showPacks = zombieCountMode ~= COUNT_MODE.OFF and packLargest > 1
 
 	glDepthTest(false)
 	for featureID, data in pairs(tracked) do
@@ -585,7 +821,7 @@ function widget:DrawWorld()
 				-- out of sight: the timer may have been reset unseen
 				text = "?"
 				r, g, b = COL_HIDDEN[1], COL_HIDDEN[2], COL_HIDDEN[3]
-				a = 0.85
+				a = TIMER_ALPHA
 			else
 				local spawnFrame = data.spawnFrame
 				if data.predictedFrame and data.predictedFrame > spawnFrame then
@@ -598,7 +834,7 @@ function widget:DrawWorld()
 					text = getDisplayText(data, remainingSec)
 
 					local c = COL_FAR
-					a = 0.85
+					a = TIMER_ALPHA
 					if remainingSec < warnSeconds then
 						c = COL_MIST
 						a = 0.6 + 0.4 * sin(frame * 0.35)
@@ -620,6 +856,15 @@ function widget:DrawWorld()
 				glBillboard()
 				glColor(r, g, b, a)
 				glText(text, 0, 0, textSize, "con")
+				local skull = data.skull
+				if showPacks and skull and not data.wasZombie and not data.hidden then
+					if zombieCountMode == COUNT_MODE.NUMERIC then
+						glColor(r, g, b, a)
+						glText(packText, 0, COUNT_TEXT_OFFSET, COUNT_TEXT_SIZE, "con")
+					else
+						drawSkulls(skull, r, g, b, min(1, a / TIMER_ALPHA))
+					end
+				end
 				glPopMatrix()
 			end
 		end
@@ -630,13 +875,19 @@ end
 
 function widget:Shutdown()
 	unregisterOptions()
+	deleteSkullLists()
 	if WG["tooltip"] and WG["tooltip"].RemoveTooltip then
 		WG["tooltip"].RemoveTooltip(TOOLTIP_NAME)
 	end
 end
 
 function widget:GetConfigData()
-	return { panelUserPos = panelUserPos, panelMode = panelMode, configVersion = CONFIG_VERSION }
+	return {
+		panelUserPos = panelUserPos,
+		panelMode = panelMode,
+		zombieCountMode = zombieCountMode,
+		configVersion = CONFIG_VERSION,
+	}
 end
 
 function widget:SetConfigData(data)
@@ -652,6 +903,10 @@ function widget:SetConfigData(data)
 		if PANEL_MODES[i] == mode then
 			panelMode = mode
 		end
+	end
+	local savedCountMode = data and data.zombieCountMode
+	if ZOMBIE_COUNT_MODES[savedCountMode] then
+		zombieCountMode = savedCountMode
 	end
 end
 
