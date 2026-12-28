@@ -1,0 +1,10 @@
+{
+  "id": "cmd_area_mex_pathing",
+  "version": "1.0.0",
+  "display_name": "Area Mex Pathing",
+  "author": "Nixha",
+  "discord_link": "",
+  "github_link": "https://github.com/Nixhah/areamexfix",
+  "description": "Draw a line and your constructors build every metal extractor along it, on a fast route around cliffs and hills. Works with the usual area mex button and hotkey; alt-drag for a circle.",
+  "last_updated": "2026-12-29T00:00:00.000Z"
+}
