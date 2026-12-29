@@ -1,0 +1,10 @@
+{
+  "id": "unit_transport_guard_constructor",
+  "version": "1.0.0",
+  "display_name": "Transport Constructor Guard",
+  "author": "Nixhah",
+  "discord_link": "",
+  "github_link": "https://github.com/Nixhah/BARcontransai",
+  "description": "Right-click a constructor with a light transport to guard it. The transport then carries it between its queued jobs whenever that is faster than walking.",
+  "last_updated": "2026-12-29T13:49:28.000Z"
+}
